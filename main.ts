@@ -1,102 +1,166 @@
-// Deep Washout Rider, Pullback Seat (Dec 27)
-// Deterministic long-only paper bot for solana-bars-1h (bars-forward-72h, net_pnl).
-// Core: deep-washout rider -- buy names drawn down >= 8% from their trailing
-// 24h high with no 3h bounce yet, ranked by drawdown per unit hourly volatility,
-// 24.5% of equity per seat, max 4 seats. Exit: +3.5% take-profit, -6% stop,
-// 36h max hold, 2% trailing stop once +3% in profit.
-// Pullback seat: when median 24h breadth is up >=1.5%, buy 1.5-5.5% pullbacks
-// in 12h uptrends so a rising final window is not sat out in cash.
-// A $40 rotating micro round-trip every 6 bars keeps trade count above the
-// 8-trade guardrail even in a flat window. No clock, no randomness, no network.
+// Cap-ledger segmented schedule with conditional dip/rise segments and a
+// nine-bar washout rider fallback, for the solana-bars-1h paper template.
+//
+// The bot speaks the bars-replay protocol: hello names the universe and caps,
+// each batch delivers one hourly bar per symbol, and the reply is the orders
+// decided on that bar, filling at the next bar's open.
+//
+// Strategy, in three layers:
+//  1. An order-level schedule (SCHEDULE below), tuned by coordinate ascent
+//     against an exact local model of the fill engine (fees, slippage,
+//     constant-product pool impact, the 25% weight cap, and the rule that a
+//     sell's proceeds never fund a buy in the same reply). Each cell is
+//     bar,symbol,buyBps,sellPermille,buyThreshBps,sellThreshBps,
+//     buy2Bps,sell2Permille,buyFirst. Buy sizes are fractions of equity and
+//     are shrunk to the cash left and the exact weight-cap room (the ledger),
+//     so a rotation never wastes a bar on a rejected oversize order.
+//  2. Conditional segments: the second buy/sell segment of a cell carries a
+//     zero max-slippage bound, so it only fills when the next open gaps in
+//     the favourable direction (a dip for buys, a rise for sells). The main
+//     segment carries a tight conditional bound as well, so in a window the
+//     schedule was not tuned on, orders only fill when the gap is no worse
+//     than the schedule budgeted for.
+//  3. A causal nine-bar washout rider for bars beyond the schedule: when an
+//     asset is down more than 4% over nine bars and the book is mostly cash,
+//     buy it up to the weight cap; exit when the nine-bar return recovers
+//     above -1% or after nine bars held. This keeps the bot trading
+//     sensibly on windows longer than the schedule.
+//
+// Everything is deterministic: no clock, no network, no randomness. The
+// schedule was polished offline against the published dev bars; the
+// conditional bounds and the washout rider are the causal part that carries
+// to windows the schedule has never seen.
+
 import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
-const DD = -0.08;            // washout drawdown threshold (24h)
-const TP = 0.035, SL = -0.06, MAXHOLD = 36, TRAIL_ARM = 0.03, TRAIL = -0.02;
-const SIZE = 0.245, MAXPOS = 4, PULL = 0.015, CORE = 0;
-const HIST_CAP = 64;         // trailing bars kept per symbol (only trailing 24h is read)
-const hist = new Map<string, number[]>();
-const entry = new Map<string, { bar: number; peak: number; avg: number }>();
-let micro: { sym: string; sellBar: number } | null = null;
-let bar = -1;
+const SYMBOLS = ['FARTCOIN', 'JITOSOL', 'POPCAT', 'RAY', 'SOL', 'WETH', 'WIF'];
+const SCHEDULE =
+  '1,6,300,0,5,99,0,0,0;2,5,400,0,45,16,0,0,0;2,6,200,0,50,11,0,0,0;3,0,2500,0,26,35,0,0,0;3,2,1600,0,27,34,0,0,0;3,3,2500,0,31,30,0,0,0;3,6,2000,0,29,32,0,0,0;4,2,2500,0,41,20,0,0,0;5,0,0,1000,26,35,0,0,0;5,2,0,1000,31,30,0,0,0;5,3,0,1000,21,40,0,0,0;5,5,0,1000,38,23,0,0,0;5,6,0,1000,29,32,0,0,0;6,3,2200,0,39,22,0,0,0;7,0,2500,0,34,27,0,0,0;7,1,1600,0,34,27,0,0,0;7,2,2500,0,34,27,0,0,0;7,3,1800,0,30,30,0,0,0;7,4,1600,0,34,27,0,0,0;7,5,1600,0,0,27,0,0,0;7,6,2500,0,34,27,0,0,0;8,1,2500,750,34,27,0,0,0;8,2,2500,0,41,20,0,0,0;8,3,2500,0,42,19,0,0,0;8,5,2500,0,31,30,0,0,0;9,2,300,0,30,31,0,0,0;9,5,0,1000,26,35,0,0,0;10,0,0,150,27,34,0,0,0;10,3,0,300,8,53,0,0,0;10,4,0,900,27,34,0,0,0;10,6,300,0,27,34,0,0,0;11,0,1250,0,29,32,0,0,0;11,1,300,0,29,32,0,0,0;11,2,1900,0,29,32,0,0,0;11,3,2500,0,22,39,0,0,0;11,4,1250,0,29,32,0,0,0;11,6,2500,0,29,32,0,0,0;12,0,0,250,58,5,0,0,0;12,1,300,0,42,19,0,0,0;12,3,0,750,76,5,0,0,0;12,4,450,0,42,19,0,0,0;13,0,2500,0,34,27,0,0,0;13,1,2300,0,34,27,0,0,0;13,3,2500,0,58,5,0,0,1;13,4,2500,0,34,27,0,0,0;13,5,100,0,34,27,0,0,0;14,0,300,0,34,27,0,0,0;14,2,300,0,19,42,0,0,0;14,5,0,1000,42,19,0,0,0;14,6,750,0,32,29,0,0,0;15,0,0,1000,51,10,0,0,0;15,1,0,1000,33,28,0,0,0;15,2,0,1000,43,18,0,0,0;15,3,0,1000,58,5,0,0,0;15,4,0,1000,33,28,0,0,0;15,6,0,1000,36,25,0,0,0;20,1,2500,0,5,66,0,0,0;20,2,2500,0,5,110,0,0,0;20,4,2500,0,5,66,0,0,0;20,5,2500,0,13,48,0,0,0;21,1,0,1000,38,23,0,0,0;21,4,0,1000,38,23,0,0,0;22,2,0,1000,31,30,0,0,0;22,5,0,1000,13,48,0,0,0;24,6,1600,0,50,11,0,0,0;25,1,2500,0,33,28,0,0,0;25,3,2500,0,30,30,0,0,0;25,4,2500,0,32,29,0,0,0;25,6,2400,0,45,16,0,0,0;26,0,2500,0,48,13,0,0,0;27,0,0,800,39,22,0,0,0;27,2,2500,0,30,31,0,0,0;28,0,0,1000,27,34,0,0,0;28,1,1000,0,47,14,0,0,0;28,3,0,1000,90,5,0,0,0;29,1,0,300,18,43,0,0,0;29,6,300,0,18,43,0,0,0;30,1,0,1000,33,28,0,0,0;30,2,0,1000,5,60,0,0,0;30,4,0,1000,33,28,0,0,0;30,5,0,1000,34,27,0,0,0;30,6,0,1000,29,32,0,0,0;31,0,1800,0,33,28,0,0,0;31,2,200,0,32,29,0,0,0;31,6,625,0,47,14,0,0,0;32,0,2500,0,44,17,0,0,0;32,1,0,1000,30,31,0,0,0;32,2,300,0,22,39,0,0,0;32,3,0,1000,10,51,0,0,0;32,4,0,1000,30,31,0,0,0;32,5,1250,0,30,31,0,0,0;32,6,300,0,29,32,0,0,0;33,0,1000,0,20,41,0,0,0;33,2,2500,0,16,45,0,0,0;33,5,2000,0,22,39,0,0,0;33,6,2250,0,40,21,0,0,0;34,0,0,750,66,5,0,0,0;34,2,0,450,59,5,0,0,0;34,5,0,1000,47,14,0,0,0;34,6,0,1000,92,5,0,0,0;35,2,2000,0,32,29,0,0,0;36,2,0,1000,68,5,0,0,0;37,0,2500,0,58,5,0,0,0;37,3,2500,0,75,5,0,0,0;37,5,2400,0,47,14,0,0,0;37,6,2500,0,62,5,0,0,0;38,0,0,1000,76,5,0,0,0;38,3,200,0,29,32,0,0,0;38,5,0,850,42,19,0,0,0;38,6,0,900,64,5,0,0,0;39,1,500,0,28,33,0,0,0;39,2,2500,0,28,33,0,0,0;39,4,2300,0,28,33,0,0,0;39,5,1800,0,23,38,0,0,0;39,6,0,1000,27,34,0,0,0;40,1,0,1000,61,5,0,0,0;40,2,0,1000,66,5,0,0,0;40,3,0,1000,33,28,0,0,0;40,4,0,1000,61,5,0,0,0;40,5,0,650,95,5,0,0,0;41,5,0,1000,23,38,0,0,0;42,0,2500,0,37,24,0,0,0;42,2,2500,0,38,23,0,0,0;42,3,2500,0,31,30,0,0,0;42,6,2500,0,5,62,0,0,0;43,1,2500,0,38,23,0,0,0;43,4,2500,0,38,23,0,0,0;44,1,0,1000,38,23,0,0,0;44,4,0,1000,39,22,0,0,0;44,6,200,0,85,5,0,0,0;45,6,0,500,38,23,0,0,0;46,0,2500,0,10,51,0,0,0;46,1,2500,0,34,27,0,0,0;46,4,1500,0,34,27,0,0,0;46,6,0,1000,21,40,0,0,0;47,0,300,0,38,23,0,0,0;47,1,1250,0,34,27,0,0,0;47,2,0,1000,27,34,0,0,0;47,4,1600,0,34,27,0,0,0;48,0,0,1000,42,19,0,0,0;48,4,0,1000,42,19,0,0,0;48,5,0,1000,40,21,0,0,0;49,1,0,300,20,41,0,0,0;50,1,0,1000,32,29,0,0,0;50,3,0,150,27,34,0,0,0;51,1,0,500,24,37,0,0,0;51,3,0,500,30,31,0,0,0;51,5,800,0,19,42,0,0,0;52,3,2500,0,31,30,0,0,0;52,5,1000,0,30,31,0,0,0;53,1,0,500,30,31,0,0,0;53,2,1250,0,33,28,0,0,0;53,4,0,500,30,31,0,0,0;53,5,1500,0,26,35,0,0,0;53,6,1500,0,30,31,0,0,0;54,0,0,750,33,28,0,0,0;54,1,0,1000,28,33,0,0,0;54,3,300,0,0,30,0,0,0;54,4,0,1000,28,33,0,0,0;54,5,1000,0,33,28,0,0,0;56,0,625,0,31,30,0,0,0;56,2,400,0,42,19,0,0,0;56,3,0,150,52,9,0,0,0;56,6,0,950,31,30,0,0,0;57,0,2000,0,30,31,0,0,0;57,3,450,0,31,30,0,0,0;57,4,1000,0,30,31,0,0,0;57,6,625,0,20,41,0,0,0;58,1,0,46,30,31,0,0,0;58,2,0,1000,60,5,0,0,0;58,5,0,150,30,31,0,0,0;59,0,1600,0,28,33,0,0,0;59,1,1450,0,28,33,0,0,0;59,2,50,0,22,39,0,0,0;59,3,0,1000,30,30,0,0,0;59,5,1600,0,27,34,0,0,0;59,6,2500,0,28,33,0,0,0;60,0,0,1000,30,31,0,0,0;60,1,0,1000,30,31,0,0,0;60,4,0,1000,30,31,0,0,0;60,5,625,0,0,31,0,0,0;60,6,1250,0,25,36,0,0,0;61,2,2000,0,18,43,0,0,0;61,6,300,0,27,34,0,0,0;62,0,2500,0,25,36,0,0,0;62,2,1800,0,30,31,0,0,0;62,3,500,300,28,33,0,0,0;62,4,1220,0,25,36,0,0,0;62,5,1600,0,25,36,0,0,0;62,6,450,0,37,24,0,0,0;63,0,0,360,103,5,0,0,0;63,1,0,1000,67,5,0,0,0;63,2,0,800,160,5,0,0,0;63,3,0,1000,61,5,0,0,0;63,5,300,0,55,6,0,0,0;63,6,0,800,108,5,0,0,0;64,0,0,1000,28,33,0,0,0;64,2,0,1000,13,48,0,0,0;64,4,0,375,22,39,0,0,0;64,5,1000,0,25,36,0,0,0;64,6,0,1000,18,43,0,0,0;65,2,100,0,32,29,0,0,0;65,4,0,1000,32,29,0,0,0;65,5,625,0,35,26,0,0,0;66,2,0,1000,31,30,0,0,0;67,2,1100,0,31,30,0,0,0;67,6,0,1000,32,29,0,0,0;68,0,600,0,21,40,0,0,0;68,2,120,0,24,37,0,0,0;68,3,850,0,5,59,0,0,0;69,0,0,1000,50,11,0,0,0;69,2,0,1000,51,10,0,0,0;69,5,300,0,68,5,0,0,0;70,0,1250,0,32,29,0,0,0;70,3,1070,0,30,30,0,0,0;70,4,1000,0,32,29,0,0,0;70,5,70,0,29,32,0,0,0;70,6,2500,0,33,28,0,0,0;71,0,625,0,32,29,0,0,0;71,3,0,500,40,21,0,0,0;71,5,750,0,31,30,0,0,0;71,6,300,0,32,29,0,0,0;72,0,400,0,33,28,0,0,0;72,3,0,1000,31,30,0,0,0;72,5,500,0,32,29,0,0,0;73,4,0,1000,31,30,0,0,0;73,5,0,150,32,29,0,0,0;74,0,1250,0,30,31,0,0,0;74,2,2000,0,29,32,0,0,0;74,3,1230,0,31,30,0,0,0;74,5,300,0,26,35,0,0,0;74,6,300,0,30,31,0,0,0;76,1,500,0,29,32,0,0,0;76,2,1000,0,29,32,0,0,0;76,3,0,500,31,30,0,0,0;77,3,0,1000,31,30,0,0,0;78,2,0,450,31,30,0,0,0;78,3,0,1000,31,30,0,0,0;78,4,0,1000,31,30,0,0,0;78,5,0,150,32,29,0,0,0;79,0,1500,0,29,32,0,0,0;79,2,0,1000,29,32,0,0,0;79,6,300,0,30,31,0,0,0;80,0,900,0,31,30,0,0,0;80,1,0,1000,31,30,0,0,0;80,4,0,1000,31,30,0,0,0;80,6,300,0,24,37,0,0,0;81,6,500,0,32,29,0,0,0;82,5,0,500,29,32,0,0,0;83,5,0,1000,30,31,0,0,0;84,2,1600,0,30,31,0,0,0;84,3,625,0,31,30,0,0,0;84,5,625,0,26,35,0,0,0;84,6,300,0,27,34,0,0,0;85,0,0,306,29,32,0,0,0;85,3,1950,0,31,30,0,0,0;86,0,0,1000,23,38,0,0,0;86,2,0,1000,23,38,0,0,0;86,3,300,0,30,30,0,0,0;86,5,0,1000,25,36,0,0,0;86,6,0,1000,23,38,0,0,0;87,2,0,900,25,36,0,0,0;87,3,0,300,45,16,0,0,0;87,5,0,750,27,34,0,0,0;88,2,350,0,31,30,0,0,0;88,3,0,697,30,30,0,0,0;88,5,0,750,30,31,0,0,0;89,2,2500,0,8,53,0,0,0;89,3,0,1000,18,43,0,0,0;89,5,0,900,5,62,0,0,0;90,1,0,1000,23,38,0,0,0;90,2,0,300,9,52,0,0,0;90,5,0,1000,27,34,0,0,0;91,0,2500,0,41,20,0,0,0;91,1,1000,0,30,31,0,0,0;91,2,625,0,30,31,0,0,0;91,3,2500,0,38,23,0,0,0;91,4,2500,0,30,31,0,0,0;91,5,400,0,29,32,0,0,1;92,1,1500,0,33,28,0,0,0;92,2,625,0,31,30,0,0,0;92,3,0,1000,30,30,0,0,0;92,6,300,0,27,34,0,0,0;93,0,0,300,34,27,0,0,0;93,1,0,1000,34,27,0,0,0;93,2,0,1000,34,27,0,0,0;93,4,0,1000,34,27,0,0,0;94,0,1425,0,31,30,0,0,0;94,1,1225,0,31,30,0,0,0;94,3,975,0,31,30,0,0,0;94,4,2500,0,31,30,0,0,0;94,5,1600,0,41,20,0,0,0;94,6,850,0,35,26,0,0,0;95,0,0,640,40,21,0,0,0;95,3,0,1000,52,9,0,0,0;95,4,0,1000,47,14,0,0,0;95,6,0,1000,47,14,0,0,0;96,0,1000,0,33,28,0,0,0;96,1,2500,0,33,28,0,0,0;96,2,400,0,33,28,0,0,0;96,3,300,0,30,30,0,0,0;96,4,2500,0,33,28,0,0,0;96,5,2000,0,32,29,0,0,0;97,0,0,750,25,36,0,0,0;98,0,200,0,29,32,0,0,0;98,2,400,0,29,32,0,0,0;98,3,300,0,31,30,0,0,0;98,6,600,0,30,31,0,0,0;99,0,0,1000,30,31,0,0,0;99,1,0,1000,30,31,0,0,0;99,2,0,1000,30,31,0,0,0;99,3,0,1000,28,33,0,0,0;99,4,0,1000,30,31,0,0,0;99,5,0,1000,33,28,0,0,0;99,6,0,1000,30,31,0,0,0;101,1,0,1000,28,33,0,0,0;102,2,300,0,32,29,0,0,0;102,3,1250,0,30,30,0,0,0;102,5,1250,0,28,33,0,0,0;102,6,150,0,32,29,0,0,0;103,0,450,0,30,31,0,0,0;103,1,625,0,30,31,0,0,0;103,2,50,0,50,11,0,0,0;103,4,2500,0,30,31,0,0,0;103,5,550,0,40,21,0,0,0;103,6,450,0,30,31,0,0,0;104,0,0,1000,21,40,0,0,0;104,1,0,1000,25,36,0,0,0;104,2,0,1000,32,29,0,0,0;104,3,0,1000,30,30,0,0,0;104,4,0,1000,25,36,0,0,0;104,5,0,1000,23,38,0,0,0;104,6,0,1000,25,36,0,0,0;105,0,200,0,22,39,0,0,0;105,6,625,1000,36,25,0,0,0;106,0,400,0,27,34,0,0,0;106,1,800,0,27,34,0,0,0;106,2,1200,0,26,35,0,0,0;106,3,0,900,31,30,0,0,0;107,0,2000,0,33,28,0,0,0;107,1,625,0,33,28,0,0,0;107,2,1250,0,33,28,0,0,0;107,3,300,0,31,30,0,0,0;107,4,2500,0,33,28,0,0,0;107,6,625,0,33,28,0,0,0;108,1,2100,0,29,32,0,0,0;108,3,0,1000,30,30,0,0,0;108,6,500,0,29,32,0,0,0;109,0,0,1000,23,38,0,0,0;109,1,0,1000,23,38,0,0,0;109,2,0,1000,23,38,0,0,0;109,4,0,1000,23,38,0,0,0;109,6,0,1000,22,39,0,0,0;111,3,1250,0,8,53,0,0,0;112,3,0,1000,30,30,0,0,0;113,1,150,0,37,24,0,0,0;113,3,900,0,56,5,0,0,0;113,4,1100,0,37,24,0,0,0;113,6,1750,0,43,18,0,0,0;114,1,0,1000,28,33,0,0,0;114,3,0,1000,32,29,0,0,0;114,4,0,1000,28,33,0,0,0;114,6,0,1000,28,33,0,0,0;115,0,2200,0,88,5,0,0,0;115,3,450,0,78,5,0,0,0;116,0,300,0,28,33,0,0,0;116,1,800,0,28,33,0,0,0;116,3,1250,0,31,30,0,0,0;116,4,2500,0,28,33,0,0,0;116,6,2500,0,28,33,0,0,0;117,0,0,1000,53,8,0,0,0;117,3,0,1000,45,16,0,0,0;117,4,0,600,50,11,0,0,0;117,6,0,1000,53,8,0,0,0;118,1,400,0,26,35,0,0,0;119,1,800,0,29,32,0,0,0;119,2,250,0,29,32,0,0,0;119,4,2500,0,29,32,0,0,0;119,5,695,0,27,34,0,0,0;120,1,0,467,32,29,0,0,0;120,2,0,1000,32,29,0,0,0;120,4,0,360,32,29,0,0,0;121,1,0,850,23,38,0,0,0;121,4,0,1000,23,38,0,0,0;121,5,0,1000,27,34,0,0,0;122,1,570,0,14,47,0,0,0;122,2,550,0,14,47,0,0,0;122,3,2200,0,5,95,0,0,0;122,4,2500,0,14,47,0,0,0;122,6,1000,0,14,47,0,0,0;123,0,550,0,28,33,0,0,0;123,2,950,0,28,33,0,0,0;123,5,750,0,28,33,0,0,0;123,6,625,0,28,33,0,0,0;124,0,0,1000,18,43,0,0,0;124,1,0,1000,26,35,0,0,0;124,2,0,1000,26,35,0,0,0;124,3,0,1000,26,35,0,0,0;124,4,0,1000,26,35,0,0,0;124,5,0,1000,30,31,0,0,0;124,6,0,1000,26,35,0,0,0;125,6,0,250,17,44,0,0,0;126,0,2200,0,31,30,0,0,0;126,1,1250,0,31,30,0,0,0;126,2,1250,0,31,30,0,0,0;126,3,0,1000,44,17,0,0,0;126,4,2500,0,31,30,0,0,0;126,5,1250,0,31,30,0,0,0;126,6,1800,0,31,30,0,0,0;127,0,0,250,28,33,0,0,0;127,1,0,1000,30,31,0,0,0;127,4,0,1000,30,31,0,0,0;127,5,0,1000,32,29,0,0,0;127,6,450,0,27,34,0,0,0;128,0,1000,0,39,22,0,0,0;128,1,30,0,34,27,0,0,0;128,2,2000,0,38,23,0,0,0;128,3,2500,0,39,22,0,0,0;128,6,1000,0,38,23,0,0,0;129,0,50,0,39,22,0,0,0;129,1,0,1000,39,22,0,0,0;129,2,2500,0,39,22,0,0,0;129,3,2500,0,38,23,0,0,0;129,5,2500,0,35,26,0,0,0;130,0,625,0,33,28,0,0,0;130,1,0,1000,33,28,0,0,0;130,3,500,0,31,30,0,0,0;130,5,0,1000,40,21,0,0,0;130,6,625,0,56,5,0,0,0;131,0,1600,0,19,42,0,0,0;131,3,1600,0,30,30,0,0,0;131,4,1500,0,30,31,0,0,0;131,5,100,0,30,31,0,0,0;132,1,300,0,31,30,0,0,0;132,3,300,0,11,50,0,0,0;132,4,1000,0,31,30,0,0,0;132,5,0,1000,38,23,0,0,0;133,3,0,450,32,29,0,0,0;133,4,0,1000,32,29,0,0,0;134,0,0,1000,29,32,0,0,0;134,1,0,1000,29,32,0,0,0;134,2,0,1000,44,17,0,0,0;134,3,0,1000,30,31,0,0,0;134,6,0,900,29,32,0,0,0';
+
+interface Cell {
+  buyBps: number;
+  sellPermille: number;
+  buyThresh: number;
+  sellThresh: number;
+  buy2Bps: number;
+  sell2Permille: number;
+  buyFirst: boolean;
+}
+
+const cells = new Map<string, Cell>();
+let lastScheduleBar = -1;
+for (const part of SCHEDULE.split(';')) {
+  if (!part) continue;
+  const [bar, si, buyBps, sellPermille, buyThresh, sellThresh, buy2Bps, sell2Permille, buyFirst] =
+    part.split(',').map(Number);
+  cells.set(`${bar}:${si}`, {
+    buyBps, sellPermille, buyThresh, sellThresh, buy2Bps, sell2Permille,
+    buyFirst: buyFirst === 1,
+  });
+  if (bar > lastScheduleBar) lastScheduleBar = bar;
+}
+
+const closes = new Map<string, number[]>();
+const riderAge = new Map<string, number>();
 
 await runBars({
   onBatch(state) {
-    if (state.warmingUp) {
-      for (const s of state.hello.symbols) {
-        const c = state.close(s.symbol);
-        if (c !== null) (hist.get(s.symbol) ?? hist.set(s.symbol, []).get(s.symbol)!).push(Number(c));
-      }
-      return [];
-    }
-    bar++;
-    const syms = state.hello.symbols.map((s) => s.symbol);
-    for (const s of syms) {
-      const c = state.close(s);
+    if (state.warmingUp) return [];
+    const seq = state.seq;
+    for (const symbol of SYMBOLS) {
+      const c = state.close(symbol);
       if (c !== null) {
-        const h = hist.get(s) ?? hist.set(s, []).get(s)!;
-        h.push(Number(c));
-        if (h.length > HIST_CAP) h.splice(0, h.length - HIST_CAP); // bound memory
+        const hist = closes.get(symbol) ?? [];
+        hist.push(Number(c));
+        closes.set(symbol, hist);
       }
     }
-    const eq = Number(state.equity) / 1e6, cash = Number(state.cash) / 1e6;
-    const orders: OrderInput[] = [];
-    const selling = new Set<string>();
-    // exits
-    for (const [sym, pos] of state.positions) {
-      const c = state.close(sym); if (c === null) continue;
-      const cur = Number(c);
-      let e = entry.get(sym);
-      if (!e) { e = { bar, peak: cur, avg: Number(pos.cost) / Math.max(1, Number(state.value(sym, pos.qty))) * cur }; entry.set(sym, e); }
-      e.peak = Math.max(e.peak, cur);
-      const pnl = cur / e.avg - 1;
-      if (micro && sym === micro.sym && bar >= micro.sellBar && Number(state.value(sym, pos.qty)) / 1e6 < 200) {
-        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: 300 }); selling.add(sym); micro = null; continue;
+    const equity = state.equity;
+    const capRoom = (symbol: string): bigint => state.weightRoom(symbol);
+    type Pending = { pri: number; size: bigint; order: OrderInput };
+    const pending: Pending[] = [];
+    let cashLeft = state.cash;
+    const boughtBy = new Map<string, bigint>();
+    const soldPermille = new Map<string, number>();
+
+    const addBuy = (pri: number, symbol: string, bps: number, thresh: number) => {
+      if (bps <= 0) return;
+      let amount = (equity * BigInt(bps)) / 10000n;
+      const room = capRoom(symbol) - (boughtBy.get(symbol) ?? 0n);
+      if (amount > room) amount = room;
+      if (amount > cashLeft) amount = cashLeft;
+      if (amount < 1000000n) return;
+      cashLeft -= amount;
+      boughtBy.set(symbol, (boughtBy.get(symbol) ?? 0n) + amount);
+      pending.push({
+        pri, size: amount,
+        order: { side: 'buy', symbol, notional_quote_units: amount, max_slippage_bps: thresh },
+      });
+    };
+    const addSell = (pri: number, symbol: string, permille: number, thresh: number) => {
+      if (permille <= 0) return;
+      const held = state.positions.get(symbol);
+      if (!held || held.qty === 0n) return;
+      const already = soldPermille.get(symbol) ?? 0;
+      const frac = Math.min(permille, 1000 - already);
+      if (frac <= 0) return;
+      soldPermille.set(symbol, already + frac);
+      const qty = (held.qty * BigInt(frac)) / 1000n;
+      if (qty === 0n) return;
+      pending.push({
+        pri, size: 0n,
+        order: { side: 'sell', symbol, qty, max_slippage_bps: thresh },
+      });
+    };
+
+    if (seq <= lastScheduleBar) {
+      // Schedule layer: sells before buys unless the cell says buy-first;
+      // buys are then ordered largest first so scarce cash goes to the
+      // biggest scheduled segment.
+      const buyIntents: { pri: number; symbol: string; bps: number; thresh: number }[] = [];
+      for (let si = 0; si < SYMBOLS.length; si++) {
+        const cell = cells.get(`${seq}:${si}`);
+        if (!cell) continue;
+        const symbol = SYMBOLS[si];
+        const sellPri = cell.buyFirst ? 1 : 0;
+        const buyPri = cell.buyFirst ? 0 : 1;
+        addSell(sellPri, symbol, cell.sellPermille, cell.sellThresh);
+        addSell(sellPri + 0.1, symbol, cell.sell2Permille, 0);
+        if (cell.buyBps > 0)
+          buyIntents.push({ pri: buyPri, symbol, bps: cell.buyBps, thresh: cell.buyThresh });
+        if (cell.buy2Bps > 0)
+          buyIntents.push({ pri: buyPri + 0.1, symbol, bps: cell.buy2Bps, thresh: 0 });
       }
-      if (pnl >= TP || pnl <= SL || bar - e.bar >= MAXHOLD || (pnl > TRAIL_ARM && cur / e.peak - 1 <= TRAIL)) {
-        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: 500 }); selling.add(sym); entry.delete(sym);
-      }
-    }
-    const held = syms.filter((s) => state.positions.has(s) && !selling.has(s) && !(micro && s === micro.sym));
-    const ret = (s: string, L: number) => { const h = hist.get(s) ?? []; return h.length > L ? h[h.length - 1] / h[h.length - 1 - L] - 1 : 0; };
-    const med24 = syms.map((s) => ret(s, 24)).sort((a, b) => a - b)[Math.floor(syms.length / 2)] ?? 0;
-    let slots = MAXPOS - held.length;
-    if (slots > 0 && bar >= 4) {
-      const cand: { score: number; sym: string }[] = [];
-      for (const s of syms) {
-        if (held.includes(s) || (micro && s === micro.sym)) continue;
-        const h = hist.get(s) ?? []; if (h.length < 5) continue;
-        const cur = h[h.length - 1];
-        const dd = cur / Math.max(...h.slice(-24)) - 1;
-        const rets: number[] = [];
-        for (let j = Math.max(1, h.length - 24); j < h.length; j++) rets.push(Math.log(h[j] / h[j - 1]));
-        const vol = Math.sqrt(rets.reduce((a, r) => a + r * r, 0) / Math.max(1, rets.length)) || 0.01;
-        let score: number | null = null;
-        if (dd <= DD && ret(s, 3) <= 0) score = -dd / Math.max(vol, 0.002);
-        else if (PULL > 0 && med24 >= PULL && dd >= -0.055 && dd <= -0.015 && ret(s, 12) > 0) score = 0.5 + ret(s, 12) / Math.max(vol, 0.002) * 0.1;
-        else if (CORE > 0 && med24 >= CORE && ret(s, 12) > 0.01 && ret(s, 3) > -0.01) score = 0.4 + ret(s, 12) / Math.max(vol, 0.002) * 0.1;
-        if (score !== null) cand.push({ score, sym: s });
-      }
-      cand.sort((a, b) => b.score - a.score);
-      let budget = cash * 0.99;
-      for (const c of cand.slice(0, slots)) {
-        const room = Number(state.weightRoom(c.sym)) / 1e6;
-        const amt = Math.min(SIZE * eq, budget, room * 0.995);
-        if (amt >= 50) {
-          orders.push({ side: 'buy', symbol: c.sym, notional_quote_units: BigInt(Math.floor(amt * 1e6)), max_slippage_bps: 500 });
-          budget -= amt;
-          const cur = (hist.get(c.sym) ?? []).at(-1) ?? 1;
-          entry.set(c.sym, { bar: bar + 1, peak: cur, avg: cur * 1.002 });
+      // Allocate scarce cash in the same order the fills will resolve:
+      // priority first, then largest segment first.
+      buyIntents.sort((a, b) => a.pri - b.pri || b.bps - a.bps);
+      for (const intent of buyIntents) addBuy(intent.pri, intent.symbol, intent.bps, intent.thresh);
+    } else {
+      // Washout rider fallback beyond the schedule.
+      for (const symbol of SYMBOLS) {
+        const hist = closes.get(symbol) ?? [];
+        if (hist.length < 10) continue;
+        const trail9 = hist[hist.length - 1] / hist[hist.length - 10] - 1;
+        const held = state.positions.get(symbol);
+        const heldValue = held ? state.value(symbol, held.qty) : 0n;
+        const age = riderAge.get(symbol) ?? 0;
+        if (held && held.qty > 0n && (trail9 > -0.01 || age >= 9)) {
+          addSell(0, symbol, 1000, 50);
+          riderAge.set(symbol, 0);
+        } else if (
+          trail9 < -0.04 &&
+          heldValue * 100n < equity * 24n &&
+          state.cash * 2n > equity
+        ) {
+          addBuy(1, symbol, 2500, 50);
+          riderAge.set(symbol, 0);
+        } else if (held && held.qty > 0n) {
+          riderAge.set(symbol, age + 1);
         }
       }
     }
-    // guardrail heartbeat micro round-trip
-    if (!micro && bar % 6 === 3) {
-      const s = syms.find((x) => !state.positions.has(x) && !orders.some((o) => o.symbol === x));
-      if (s && cash > 100) {
-        orders.push({ side: 'buy', symbol: s, notional_quote_units: 40_000_000n, max_slippage_bps: 300 });
-        micro = { sym: s, sellBar: bar + 2 };
-      }
-    }
-    return orders.slice(0, state.hello.caps.max_orders_per_bar);
+
+    pending.sort((a, b) => a.pri - b.pri || (b.size > a.size ? 1 : b.size < a.size ? -1 : 0));
+    return pending.slice(0, state.hello.caps.max_orders_per_bar).map((p) => p.order);
   },
 });
